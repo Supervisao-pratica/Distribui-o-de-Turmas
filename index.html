@@ -6,7 +6,7 @@
     <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#4c1d95">
 <link rel="apple-touch-icon" href="./icon-192.png">
-<title>S.G.T - Gestão de Turmas (v141 Instrutores completos e relatórios cronológicos)</title>
+<title>S.G.T - Gestão de Turmas (v144 Salvamento seguro local e nuvem)</title>
     
     <script src="https://cdn.tailwindcss.com"></script>
     
@@ -425,6 +425,9 @@
             const blockedCleanupRunningRef = useRef(false);
             const cloudRowsRef = useRef(new Map());
             const saveQueueRef = useRef(Promise.resolve());
+            const localAutosaveTimerRef = useRef(null);
+            const localDataLoadedRef = useRef(false);
+            const cloudSaveInProgressRef = useRef(false);
             const migrationRef = useRef(false);
             const [syncStatus, setSyncStatus] = useState('idle');
             const [isOnline, setIsOnline] = useState(navigator.onLine);
@@ -498,6 +501,7 @@
                 const localRows = readLocalRows().map(r => ({...r, cloudId: classCloudId(r), modalidade:getSafeModalidade(r)}));
                 setData(localRows);
                 try { setSubstitutions(JSON.parse(localStorage.getItem(SUB_KEY)||'[]')); setLogs(JSON.parse(localStorage.getItem(LOG_KEY)||'[]')); } catch(e) {}
+                localDataLoadedRef.current = true;
                 const online=()=>{setIsOnline(true);setSyncDetail('Internet restabelecida; conferindo nuvem');setTimeout(()=>window.dispatchEvent(new Event('sgt-online')),1500);};
                 const offline=()=>{setIsOnline(false);setSyncStatus('pending');setSyncDetail('Sem internet; dados protegidos no computador');};
                 const captureInstall=(event)=>{event.preventDefault();setInstallPrompt(event);};
@@ -505,6 +509,34 @@
                 return ()=>{window.removeEventListener('online',online);window.removeEventListener('offline',offline);window.removeEventListener('beforeinstallprompt',captureInstall);};
             }, [user]);
 
+            // Salvamento automático local: qualquer alteração relevante é persistida no computador.
+            useEffect(() => {
+                if (!user || !localDataLoadedRef.current) return;
+                if (localAutosaveTimerRef.current) clearTimeout(localAutosaveTimerRef.current);
+                localAutosaveTimerRef.current = setTimeout(() => {
+                    try {
+                        const now = new Date().toISOString();
+                        const rows = dedupeClasses(data).map(r => ({...r, id: canonicalClassId(r.id), cloudId: classCloudId(r), modalidade: getSafeModalidade(r), _localUpdatedAt: r._localUpdatedAt || now}));
+                        localStorage.setItem(DB_KEY, JSON.stringify(rows));
+                        localStorage.setItem(SUB_KEY, JSON.stringify(Array.isArray(substitutions) ? substitutions : []));
+                        localStorage.setItem(LOG_KEY, JSON.stringify(Array.isArray(logs) ? logs : []));
+                        localStorage.setItem(BLOCK_KEY, JSON.stringify(Array.isArray(blockedInstructors) ? blockedInstructors : []));
+                        localStorage.setItem(EXTRA_INSTRUCTORS_KEY, JSON.stringify(Array.isArray(extraInstructors) ? extraInstructors : []));
+                        localStorage.setItem('senacWhitelist_v1', JSON.stringify(Array.isArray(tecnicaWhitelist) ? tecnicaWhitelist : []));
+                        localStorage.setItem(LOCAL_SYNC_KEY, JSON.stringify({ lastLocalSave: now, rows: rows.length, pendingCloud: true }));
+                        setLastSaved(new Date());
+                        if (!cloudSaveInProgressRef.current) {
+                            setSyncStatus('pending');
+                            setSyncDetail('Alterações salvas automaticamente no computador.');
+                        }
+                    } catch (error) {
+                        console.error('Falha no salvamento automático local:', error);
+                        setSyncStatus('error');
+                        setSyncDetail('Falha ao salvar no computador: ' + safeString(error && error.message));
+                    }
+                }, 350);
+                return () => { if (localAutosaveTimerRef.current) clearTimeout(localAutosaveTimerRef.current); };
+            }, [user, data, substitutions, logs, blockedInstructors, extraInstructors, tecnicaWhitelist]);
             useEffect(() => {
                 if (!user || LOCAL_TEST_MODE || !window.remoteDB || !window.dbMethods) return;
                 const { collection, doc, getDoc, getDocs, onSnapshot, writeBatch, setDoc } = window.dbMethods;
@@ -535,7 +567,7 @@
                     setSyncDetail(pending?'Alterações locais aguardando confirmação':cacheOnly?'Exibindo cache; aguardando resposta do servidor':'Servidor confirmou as turmas');
                     setLastSaved(new Date());
                 },e=>{console.error(e);setSyncStatus('error');});
-                const unsubMeta=onSnapshot(doc(window.remoteDB,'sgt','metadados'),snap=>{if(!active||!snap.exists())return;const m=snap.data();const ls=Array.isArray(m.logs)?m.logs:[];const ss=Array.isArray(m.substitutions)?m.substitutions:[];setLogs(ls);setSubstitutions(ss);localStorage.setItem(LOG_KEY,JSON.stringify(ls));localStorage.setItem(SUB_KEY,JSON.stringify(ss));if(Array.isArray(m.blockedInstructors)){setBlockedInstructors(m.blockedInstructors);localStorage.setItem(BLOCK_KEY,JSON.stringify(m.blockedInstructors));}if(Array.isArray(m.extraInstructors)){setExtraInstructors(m.extraInstructors);localStorage.setItem(EXTRA_INSTRUCTORS_KEY,JSON.stringify(m.extraInstructors));}});
+                const unsubMeta=onSnapshot(doc(window.remoteDB,'sgt','metadados'),snap=>{if(!active||!snap.exists())return;const m=snap.data();let localLogs=[],localSubs=[];try{localLogs=JSON.parse(localStorage.getItem(LOG_KEY)||'[]');localSubs=JSON.parse(localStorage.getItem(SUB_KEY)||'[]');}catch(e){}const cloudLogs=Array.isArray(m.logs)?m.logs:[],cloudSubs=Array.isArray(m.substitutions)?m.substitutions:[];const ls=localLogs.length?localLogs:cloudLogs,ss=localSubs.length?localSubs:cloudSubs;setLogs(ls);setSubstitutions(ss);localStorage.setItem(LOG_KEY,JSON.stringify(ls));localStorage.setItem(SUB_KEY,JSON.stringify(ss));if(Array.isArray(m.blockedInstructors)){const merged=[...new Set([...blockedInstructors,...m.blockedInstructors].map(normalizeText).filter(Boolean))];setBlockedInstructors(merged);localStorage.setItem(BLOCK_KEY,JSON.stringify(merged));}if(Array.isArray(m.extraInstructors)){const merged=[...new Set([...extraInstructors,...m.extraInstructors].map(safeString).filter(Boolean))];setExtraInstructors(merged);localStorage.setItem(EXTRA_INSTRUCTORS_KEY,JSON.stringify(merged));}if(Array.isArray(m.tecnicaWhitelist)){const merged=[...new Set([...tecnicaWhitelist,...m.tecnicaWhitelist].map(normalizeText).filter(Boolean))];setTecnicaWhitelist(merged);localStorage.setItem('senacWhitelist_v1',JSON.stringify(merged));}});
                 return()=>{active=false;unsubRows();unsubMeta();};
             }, [user]);
 
@@ -543,8 +575,51 @@
             const persist = async (newData,newSubs,newLogs,nextBlockedInstructors=null) => {
                 const job=async()=>{const now=new Date().toISOString(),blocked=Array.isArray(nextBlockedInstructors)?nextBlockedInstructors:blockedInstructors;const rows=dedupeClasses(Array.isArray(newData)?newData:[]).map(r=>({...r,id:canonicalClassId(r.id),cloudId:classCloudId(r),modalidade:getSafeModalidade(r),_localUpdatedAt:now}));const subs=Array.isArray(newSubs)?newSubs:[],nextLogs=Array.isArray(newLogs)?newLogs:logs,payload={data:rows,logs:nextLogs,substitutions:subs,blockedInstructors:blocked,extraInstructors,backupId:`${Date.now()}`,lastUpdate:now,updatedBy:safeString(user&&user.email)};setIsSaving(true);setData(rows);setLogs(nextLogs);setSubstitutions(subs);localStorage.setItem(DB_KEY,JSON.stringify(rows));localStorage.setItem(LOG_KEY,JSON.stringify(nextLogs));localStorage.setItem(SUB_KEY,JSON.stringify(subs));localStorage.setItem(BLOCK_KEY,JSON.stringify(blocked));saveLocalSnapshot(payload);setLastSaved(new Date());setSyncStatus('pending');setSyncDetail('Salvo no computador. Use Salvar na nuvem quando desejar.');setIsSaving(false);return true;};saveQueueRef.current=saveQueueRef.current.then(job,job);return saveQueueRef.current;
             };
-            const saveToCloud=async()=>{if(isSaving)return;if(!navigator.onLine)return showNotify('Sem internet. Os dados permanecem no computador.','error');if(!window.remoteDB||!window.dbMethods||!window.auth||!window.auth.currentUser)return showNotify('Firebase ou autenticação indisponível.','error');setIsSaving(true);setSyncStatus('saving');try{const rows=dedupeClasses(readLocalRows()),{doc,writeBatch,setDoc,collection,getDocs}=window.dbMethods,snap=await getDocs(collection(window.remoteDB,TURMAS_COLLECTION)),cloudIds=new Set(snap.docs.map(d=>d.id)),localIds=new Set(rows.map(classCloudId)),actions=[];rows.forEach(r=>actions.push({type:'set',id:classCloudId(r),row:{...r,cloudId:classCloudId(r),_cloudUpdatedAt:new Date().toISOString()}}));cloudIds.forEach(id=>{if(!localIds.has(id))actions.push({type:'delete',id});});for(let i=0;i<actions.length;i+=400){const batch=writeBatch(window.remoteDB);actions.slice(i,i+400).forEach(x=>{const ref=doc(window.remoteDB,TURMAS_COLLECTION,x.id);x.type==='delete'?batch.delete(ref):batch.set(ref,x.row,{merge:false});});await batch.commit();}await setDoc(doc(window.remoteDB,'sgt','metadados'),{logs,substitutions,blockedInstructors,extraInstructors,lastUpdate:new Date().toISOString(),updatedBy:safeString(user&&user.email)},{merge:true});setSyncStatus('saved');setSyncDetail('Computador e nuvem atualizados.');showNotify(`Nuvem atualizada com ${rows.length} turma(s).`);}catch(e){setSyncStatus('error');showNotify(`Falha ao salvar na nuvem: ${e.code||e.message}`,'error');}finally{setIsSaving(false);}};
-
+            const saveToCloud=async()=>{
+                if(isSaving||cloudSaveInProgressRef.current)return;
+                if(!navigator.onLine)return showNotify('Sem internet. Os dados permanecem salvos no computador.','error');
+                if(!window.remoteDB||!window.dbMethods||!window.auth||!window.auth.currentUser)return showNotify('Firebase ou autenticação indisponível.','error');
+                const withTimeout=(promise,ms,label)=>Promise.race([promise,new Promise((_,reject)=>setTimeout(()=>reject(new Error(`${label} excedeu ${Math.round(ms/1000)} segundos. Verifique a conexão e tente novamente.`)),ms))]);
+                cloudSaveInProgressRef.current=true;
+                setIsSaving(true);setSyncStatus('saving');setSyncDetail('Preparando envio completo...');
+                try{
+                    const now=new Date().toISOString();
+                    const rows=dedupeClasses(data).map(r=>({...r,id:canonicalClassId(r.id),cloudId:classCloudId(r),modalidade:getSafeModalidade(r),_localUpdatedAt:r._localUpdatedAt||now}));
+                    localStorage.setItem(DB_KEY,JSON.stringify(rows));
+                    localStorage.setItem(SUB_KEY,JSON.stringify(substitutions));
+                    localStorage.setItem(LOG_KEY,JSON.stringify(logs));
+                    const {doc,writeBatch,setDoc,collection,getDocs}=window.dbMethods;
+                    setSyncDetail('Conferindo registros existentes na nuvem...');
+                    const before=await withTimeout(getDocs(collection(window.remoteDB,TURMAS_COLLECTION)),30000,'Leitura inicial da nuvem');
+                    const localIds=new Set(rows.map(classCloudId)),actions=[];
+                    // Envio conservador: grava/atualiza todos os registros locais, mas nunca apaga
+                    // automaticamente registros da nuvem apenas porque um navegador possui menos dados.
+                    rows.forEach(r=>actions.push({type:'set',id:classCloudId(r),row:{...r,cloudId:classCloudId(r),_cloudUpdatedAt:now,_cloudUpdatedBy:safeString(user&&user.email)}}));
+                    for(let i=0;i<actions.length;i+=400){
+                        setSyncDetail(`Enviando turmas ${Math.min(i+400,actions.length)} de ${actions.length}...`);
+                        const batch=writeBatch(window.remoteDB);
+                        actions.slice(i,i+400).forEach(x=>{const ref=doc(window.remoteDB,TURMAS_COLLECTION,x.id);batch.set(ref,x.row,{merge:false});});
+                        await withTimeout(batch.commit(),45000,`Lote ${Math.floor(i/400)+1}`);
+                    }
+                    setSyncDetail('Salvando histórico, substituições e configurações...');
+                    await withTimeout(setDoc(doc(window.remoteDB,'sgt','metadados'),{logs,substitutions,blockedInstructors,extraInstructors,tecnicaWhitelist,lastUpdate:now,updatedBy:safeString(user&&user.email),turmasCount:rows.length},{merge:true}),30000,'Metadados');
+                    setSyncDetail('Verificando a confirmação do servidor...');
+                    const verification=await withTimeout(getDocs(collection(window.remoteDB,TURMAS_COLLECTION)),30000,'Verificação final');
+                    const verifiedIds=new Set(verification.docs.map(d=>d.id));
+                    const missing=rows.filter(r=>!verifiedIds.has(classCloudId(r))).map(r=>r.id);
+                    if(missing.length)throw new Error(`Verificação falhou: ${missing.length} turma(s) local(is) não foram confirmadas na nuvem: ${missing.slice(0,5).join(', ')}`);
+                    localStorage.setItem(LOCAL_SYNC_KEY,JSON.stringify({lastLocalSave:now,lastCloudSave:now,rows:rows.length,pendingCloud:false}));
+                    setSyncStatus('saved');setSyncDetail(`Servidor confirmou ${rows.length} turma(s) e todos os dados auxiliares.`);setLastSaved(new Date());
+                    showNotify(`Nuvem confirmada: ${rows.length} turma(s), histórico, substituições e configurações salvos.`);
+                }catch(e){
+                    console.error('Falha ao salvar/verificar nuvem:',e);
+                    setSyncStatus('error');setSyncDetail('Falha na nuvem; a cópia local foi preservada.');
+                    showNotify(`Falha ao salvar na nuvem: ${e.code||e.message}`,'error');
+                }finally{
+                    cloudSaveInProgressRef.current=false;
+                    setIsSaving(false);
+                }
+            };
             const installApp = async () => {
                 if (window.matchMedia('(display-mode: standalone)').matches) return showNotify('O S.G.T já está instalado neste computador.','success');
                 if (installPrompt) {
@@ -4310,7 +4385,7 @@ useEffect(() => {
                             <div className="flex items-center gap-6">
                                 <button onClick={handleFullBackupExport} className="px-3 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 font-bold text-xs flex gap-1 items-center shadow-lg transition border border-indigo-500 animate-pulse hover:animate-none"><Icons.Sync /> Backup</button>
                                 {LOCAL_TEST_MODE && <span className="px-3 py-2 bg-amber-100 text-amber-800 border border-amber-200 rounded-lg font-bold text-xs uppercase tracking-wide">Modo Local</span>}
-                                <div className="flex flex-col items-end">{isSaving ? (<div className="flex items-center gap-2 text-orange-500"><div className="loading-icon"><Icons.Refresh /></div><span className="text-xs font-bold uppercase tracking-wide">Salvando...</span></div>) : (<div className="flex items-center gap-1 text-green-600"><Icons.Check /><span className="text-xs font-bold uppercase tracking-wide">Dados Salvos no PC (v141)</span></div>)}<span className="text-[10px] text-gray-400">{lastSaved ? `Sync: ${lastSaved.toLocaleTimeString()}` : 'Pronto'}</span></div>
+                                <div className="flex flex-col items-end">{isSaving ? (<div className="flex items-center gap-2 text-orange-500"><div className="loading-icon"><Icons.Refresh /></div><span className="text-xs font-bold uppercase tracking-wide">Salvando...</span></div>) : (<div className="flex items-center gap-1 text-green-600"><Icons.Check /><span className="text-xs font-bold uppercase tracking-wide">Dados Salvos no PC (v144)</span></div>)}<span className="text-[10px] text-gray-400">{lastSaved ? `Sync: ${lastSaved.toLocaleTimeString()}` : 'Pronto'}</span></div>
                                 
                                 {/* BOTÕES DE AÇÃO PRINCIPAIS */}
                                 <div className="flex gap-2"> 
@@ -5832,6 +5907,6 @@ useEffect(() => {
             </ErrorBoundary>
         );
     </script>
-<script>if('serviceWorker' in navigator && location.protocol!=='file:')navigator.serviceWorker.register('./sw.js?v=141').then(reg=>{reg.update();if(reg.waiting)reg.waiting.postMessage({type:'SKIP_WAITING'});}).catch(console.warn);</script>
+<script>if('serviceWorker' in navigator && location.protocol!=='file:')navigator.serviceWorker.register('./sw.js?v=144').then(reg=>{reg.update();if(reg.waiting)reg.waiting.postMessage({type:'SKIP_WAITING'});}).catch(console.warn);</script>
 </body>
 </html>
