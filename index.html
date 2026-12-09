@@ -6,7 +6,7 @@
     <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#4c1d95">
 <link rel="apple-touch-icon" href="./icon-192.png">
-<title>S.G.T - Gestão de Turmas (v145 Salvamento por versao mais recente + backup automatico 08:00)</title>
+<title>S.G.T - Gestão de Turmas (v146 Exclusao propagada para a nuvem + backup automatico 08:00)</title>
     
     <script src="https://cdn.tailwindcss.com"></script>
     
@@ -330,7 +330,8 @@
         const TURMAS_COLLECTION = 'sgt_turmas';
         const LOCAL_SYNC_KEY = 'sgtLocalSyncState_v119';
         const LOCAL_BACKUPS_KEY = 'sgtLocalBackups_v119';
-        const AUTO_CLOUD_BACKUP_KEY = 'sgtLastAutoCloudBackup_v145';
+        const AUTO_CLOUD_BACKUP_KEY = 'sgtLastAutoCloudBackup_v146';
+        const DELETED_KEY = 'sgtDeletedTurmas_v146'; // v146: lista de turmas excluidas (tombstones), para a exclusao ir para a nuvem e nao voltar
         const LOCAL_BACKUPS_MAX = 5; // v145: era 50 snapshots completos, estourava a cota do localStorage
         const canonicalClassId = (value) => safeString(value)
             .replace(/[\u00A0\u2007\u202F\u200B-\u200D\uFEFF]/g, ' ')
@@ -388,6 +389,21 @@
             (Array.isArray(cloudSubs)?cloudSubs:[]).forEach(put);
             return [...map.values()];
         };
+        // v146: EXCLUSAO PROPAGADA (tombstone).
+        // Apagar so no computador nao basta: sem isso, o merge com a nuvem
+        // ressuscita a turma na outra maquina. A exclusao fica registrada
+        // com id + data/hora + quem excluiu, vai para sgt/metadados na nuvem
+        // e o saveToCloud apaga de fato o documento em sgt_turmas.
+        const readDeletedFromStorage = () => { try { const s=JSON.parse(localStorage.getItem(DELETED_KEY)||'[]'); return Array.isArray(s)?s:[]; } catch(e){ return []; } };
+        const mergeDeletedLists = (a,b) => {
+            const map=new Map();
+            const put=(d)=>{ if(!d||typeof d!=='object')return; const id=canonicalClassId(d.id||d.turmaId||d.turma); if(!id)return; const entry={id, deletedAt: safeString(d.deletedAt||d.timestamp||new Date(0).toISOString()), deletedBy: safeString(d.deletedBy||'')}; const prev=map.get(id); if(!prev || Date.parse(entry.deletedAt||0) >= Date.parse(prev.deletedAt||0)) map.set(id,entry); };
+            (Array.isArray(a)?a:[]).forEach(put);
+            (Array.isArray(b)?b:[]).forEach(put);
+            return [...map.values()];
+        };
+        const isRowDeleted = (row, deletedList) => { if(!row) return false; const id=canonicalClassId(row.id); const entry=(deletedList||[]).find(d=>canonicalClassId(d.id)===id); if(!entry) return false; return Date.parse(entry.deletedAt||0) >= rowTimestamp(row); };
+        const filterDeletedRows = (rows, deletedList) => (Array.isArray(rows)?rows:[]).filter(r=>!isRowDeleted(r, deletedList));
         const readLocalRows = () => { try { const r=JSON.parse(localStorage.getItem(DB_KEY)||'[]'); return dedupeClasses(r); } catch { return []; } };
         const saveLocalSnapshot = (payload) => {
             // v145: max 5 snapshots (era 50) e tolerante a cota cheia.
@@ -517,6 +533,11 @@
                 }
             });
 
+            // v146: turmas excluidas (tombstones). Compartilhado entre as 4 analistas via nuvem.
+            const [deletedTurmas, setDeletedTurmas] = useState(() => { try { const s=JSON.parse(localStorage.getItem(DELETED_KEY)||'[]'); return Array.isArray(s)?s:[]; } catch(e){ return []; } });
+            const deletedTurmasRef = useRef(null);
+            deletedTurmasRef.current = deletedTurmas;
+
             const toggleTecnicaPermission = (nome) => {
                 const normName = normalizeText(nome);
                 let newList;
@@ -548,7 +569,8 @@
             // === BASE HÍBRIDA: SEMPRE LÊ COMPUTADOR E NUVEM ===
             useEffect(() => {
                 if (!user) return;
-                const localRows = readLocalRows().map(r => ({...r, cloudId: classCloudId(r), modalidade:getSafeModalidade(r)}));
+                const localRows = filterDeletedRows(readLocalRows(), readDeletedFromStorage()).map(r => ({...r, cloudId: classCloudId(r), modalidade:getSafeModalidade(r)}));
+                setDeletedTurmas(readDeletedFromStorage());
                 setData(localRows);
                 try { setSubstitutions(JSON.parse(localStorage.getItem(SUB_KEY)||'[]')); setLogs(JSON.parse(localStorage.getItem(LOG_KEY)||'[]')); } catch(e) {}
                 localDataLoadedRef.current = true;
@@ -573,6 +595,7 @@
                         localStorage.setItem(BLOCK_KEY, JSON.stringify(Array.isArray(blockedInstructors) ? blockedInstructors : []));
                         localStorage.setItem(EXTRA_INSTRUCTORS_KEY, JSON.stringify(Array.isArray(extraInstructors) ? extraInstructors : []));
                         localStorage.setItem('senacWhitelist_v1', JSON.stringify(Array.isArray(tecnicaWhitelist) ? tecnicaWhitelist : []));
+                        localStorage.setItem(DELETED_KEY, JSON.stringify(Array.isArray(deletedTurmas) ? deletedTurmas : []));
                         localStorage.setItem(LOCAL_SYNC_KEY, JSON.stringify({ lastLocalSave: now, rows: rows.length, pendingCloud: true }));
                         setLastSaved(new Date());
                         if (!cloudSaveInProgressRef.current) {
@@ -586,7 +609,7 @@
                     }
                 }, 350);
                 return () => { if (localAutosaveTimerRef.current) clearTimeout(localAutosaveTimerRef.current); };
-            }, [user, data, substitutions, logs, blockedInstructors, extraInstructors, tecnicaWhitelist]);
+            }, [user, data, substitutions, logs, blockedInstructors, extraInstructors, tecnicaWhitelist, deletedTurmas]);
             useEffect(() => {
                 if (!user || LOCAL_TEST_MODE || !window.remoteDB || !window.dbMethods) return;
                 const { collection, doc, getDoc, getDocs, onSnapshot, writeBatch, setDoc } = window.dbMethods;
@@ -608,7 +631,8 @@
                     const cloud=snap.docs.map(d=>({...d.data(),cloudId:d.id,_pendingWrites:d.metadata.hasPendingWrites}));
                     cloudRowsRef.current=new Map(cloud.map(r=>[r.cloudId,r]));
                     const local=dedupeClasses(readLocalRows());
-                    const rows=mergeRowsByTimestamp(local,cloud).map(r=>({...r,cloudId:classCloudId(r),modalidade:getSafeModalidade(r)}));
+                    const deletedNow=mergeDeletedLists(readDeletedFromStorage(), deletedTurmasRef.current||[]);
+                    const rows=filterDeletedRows(mergeRowsByTimestamp(local,cloud), deletedNow).map(r=>({...r,cloudId:classCloudId(r),modalidade:getSafeModalidade(r)}));
                     setData(rows); localStorage.setItem(DB_KEY,JSON.stringify(rows));
                     const pending=snap.metadata.hasPendingWrites;
                     const cacheOnly=snap.metadata.fromCache;
@@ -616,7 +640,7 @@
                     setSyncDetail(pending?'Alterações locais aguardando confirmação':cacheOnly?'Exibindo cache; aguardando resposta do servidor':'Servidor confirmou as turmas');
                     setLastSaved(new Date());
                 },e=>{console.error(e);setSyncStatus('error');});
-                const unsubMeta=onSnapshot(doc(window.remoteDB,'sgt','metadados'),snap=>{if(!active||!snap.exists())return;const m=snap.data();let localLogs=[],localSubs=[];try{localLogs=JSON.parse(localStorage.getItem(LOG_KEY)||'[]');localSubs=JSON.parse(localStorage.getItem(SUB_KEY)||'[]');}catch(e){}const cloudLogs=Array.isArray(m.logs)?m.logs:[],cloudSubs=Array.isArray(m.substitutions)?m.substitutions:[];const ls=mergeLogsById(localLogs,cloudLogs),ss=mergeSubsByKey(localSubs,cloudSubs);setLogs(ls);setSubstitutions(ss);localStorage.setItem(LOG_KEY,JSON.stringify(ls));localStorage.setItem(SUB_KEY,JSON.stringify(ss));if(Array.isArray(m.blockedInstructors)){const merged=[...new Set([...blockedInstructors,...m.blockedInstructors].map(normalizeText).filter(Boolean))];setBlockedInstructors(merged);localStorage.setItem(BLOCK_KEY,JSON.stringify(merged));}if(Array.isArray(m.extraInstructors)){const merged=[...new Set([...extraInstructors,...m.extraInstructors].map(safeString).filter(Boolean))];setExtraInstructors(merged);localStorage.setItem(EXTRA_INSTRUCTORS_KEY,JSON.stringify(merged));}if(Array.isArray(m.tecnicaWhitelist)){const merged=[...new Set([...tecnicaWhitelist,...m.tecnicaWhitelist].map(normalizeText).filter(Boolean))];setTecnicaWhitelist(merged);localStorage.setItem('senacWhitelist_v1',JSON.stringify(merged));}});
+                const unsubMeta=onSnapshot(doc(window.remoteDB,'sgt','metadados'),snap=>{if(!active||!snap.exists())return;const m=snap.data();let localLogs=[],localSubs=[];try{localLogs=JSON.parse(localStorage.getItem(LOG_KEY)||'[]');localSubs=JSON.parse(localStorage.getItem(SUB_KEY)||'[]');}catch(e){}const cloudLogs=Array.isArray(m.logs)?m.logs:[],cloudSubs=Array.isArray(m.substitutions)?m.substitutions:[];const ls=mergeLogsById(localLogs,cloudLogs),ss=mergeSubsByKey(localSubs,cloudSubs);const cloudDeleted=Array.isArray(m.deletedTurmas)?m.deletedTurmas:[];const mergedDeleted=mergeDeletedLists(readDeletedFromStorage(),cloudDeleted);setDeletedTurmas(mergedDeleted);localStorage.setItem(DELETED_KEY,JSON.stringify(mergedDeleted));setData(prev=>filterDeletedRows(Array.isArray(prev)?prev:[],mergedDeleted));setLogs(ls);setSubstitutions(ss);localStorage.setItem(LOG_KEY,JSON.stringify(ls));localStorage.setItem(SUB_KEY,JSON.stringify(ss));if(Array.isArray(m.blockedInstructors)){const merged=[...new Set([...blockedInstructors,...m.blockedInstructors].map(normalizeText).filter(Boolean))];setBlockedInstructors(merged);localStorage.setItem(BLOCK_KEY,JSON.stringify(merged));}if(Array.isArray(m.extraInstructors)){const merged=[...new Set([...extraInstructors,...m.extraInstructors].map(safeString).filter(Boolean))];setExtraInstructors(merged);localStorage.setItem(EXTRA_INSTRUCTORS_KEY,JSON.stringify(merged));}if(Array.isArray(m.tecnicaWhitelist)){const merged=[...new Set([...tecnicaWhitelist,...m.tecnicaWhitelist].map(normalizeText).filter(Boolean))];setTecnicaWhitelist(merged);localStorage.setItem('senacWhitelist_v1',JSON.stringify(merged));}});
                 return()=>{active=false;unsubRows();unsubMeta();};
             }, [user]);
 
@@ -625,7 +649,7 @@
             // cujo CONTEUDO mudou (ou quando forceNewTimestamp=true, ex. restauracao).
             // Antes, TODAS as turmas ganhavam "agora", entao o local sempre parecia
             // mais recente que a nuvem e o merge perdia edicoes de outra maquina.
-            const persist = async (newData,newSubs,newLogs,nextBlockedInstructors=null,forceNewTimestamp=false) => {
+            const persist = async (newData,newSubs,newLogs,nextBlockedInstructors=null,forceNewTimestamp=false,nextDeletedTurmas=null) => {
                 const job=async()=>{
                     const now=new Date().toISOString();
                     const blocked=Array.isArray(nextBlockedInstructors)?nextBlockedInstructors:blockedInstructors;
@@ -638,10 +662,14 @@
                     });
                     const subs=Array.isArray(newSubs)?newSubs:[];
                     const nextLogs=Array.isArray(newLogs)?newLogs:logs;
-                    const payload={data:rows,logs:nextLogs,substitutions:subs,blockedInstructors:blocked,extraInstructors,backupId:`${Date.now()}`,lastUpdate:now,updatedBy:safeString(user&&user.email)};
-                    setIsSaving(true);setData(rows);setLogs(nextLogs);setSubstitutions(subs);
-                    localStorage.setItem(DB_KEY,JSON.stringify(rows));localStorage.setItem(LOG_KEY,JSON.stringify(nextLogs));localStorage.setItem(SUB_KEY,JSON.stringify(subs));localStorage.setItem(BLOCK_KEY,JSON.stringify(blocked));
-                    saveLocalSnapshot(payload);setLastSaved(new Date());setSyncStatus('pending');setSyncDetail('Salvo no computador. Backup automatico na nuvem todos os dias as 08:00.');setIsSaving(false);return true;
+                    // v146: se a turma esta em `rows`, ela voltou a existir (recriacao/restauracao),
+                    // entao o tombstone dela sai. Se nao esta, o tombstone fica.
+                    const rawDeleted=Array.isArray(nextDeletedTurmas)?nextDeletedTurmas:deletedTurmas;
+                    const cleanedDeleted=(Array.isArray(rawDeleted)?rawDeleted:[]).filter(d=>!rows.some(r=>canonicalClassId(r.id)===canonicalClassId(d.id)));
+                    const payload={data:rows,logs:nextLogs,substitutions:subs,blockedInstructors:blocked,extraInstructors,deletedTurmas:cleanedDeleted,backupId:`${Date.now()}`,lastUpdate:now,updatedBy:safeString(user&&user.email)};
+                    setIsSaving(true);setData(rows);setLogs(nextLogs);setSubstitutions(subs);setDeletedTurmas(cleanedDeleted);
+                    localStorage.setItem(DB_KEY,JSON.stringify(rows));localStorage.setItem(LOG_KEY,JSON.stringify(nextLogs));localStorage.setItem(SUB_KEY,JSON.stringify(subs));localStorage.setItem(BLOCK_KEY,JSON.stringify(blocked));localStorage.setItem(DELETED_KEY,JSON.stringify(cleanedDeleted));
+                    saveLocalSnapshot(payload);setLastSaved(new Date());setSyncStatus('pending');setSyncDetail('Salvo no computador. Exclusoes vao para a nuvem no proximo "Salvar na nuvem" ou no backup automatico das 08:00.');setIsSaving(false);return true;
                 };
                 saveQueueRef.current=saveQueueRef.current.then(job,job);return saveQueueRef.current;
             };
@@ -658,15 +686,23 @@
                     localStorage.setItem(DB_KEY,JSON.stringify(rows));
                     localStorage.setItem(SUB_KEY,JSON.stringify(substitutions));
                     localStorage.setItem(LOG_KEY,JSON.stringify(logs));
-                    const {doc,writeBatch,setDoc,collection,getDocs}=window.dbMethods;
+                    const {doc,writeBatch,setDoc,collection,getDocs,getDoc}=window.dbMethods;
                     setSyncDetail('Conferindo registros existentes na nuvem...');
                     const before=await withTimeout(getDocs(collection(window.remoteDB,TURMAS_COLLECTION)),30000,'Leitura inicial da nuvem');
                     // v145: merge antes de subir. Se a nuvem tem uma versao mais recente de uma
                     // turma, ela vence e nao e sobrescrita pela copia local mais antiga.
                     const cloudBefore=new Map(before.docs.map(d=>[d.id,{...d.data(),cloudId:d.id}]));
                     const cloudBeforeRows=[...cloudBefore.values()];
+                    // v146: buscar a lista de excluidas da nuvem antes de subir.
+                    let cloudDeleted=[];
+                    try { const metaSnap=await withTimeout(getDoc(doc(window.remoteDB,'sgt','metadados')),30000,'Leitura dos metadados'); if(metaSnap.exists()&&Array.isArray(metaSnap.data().deletedTurmas)) cloudDeleted=metaSnap.data().deletedTurmas; } catch(e){ console.warn('Metadados p/ exclusoes:',e); }
+                    const mergedDeletedRaw=mergeDeletedLists(readDeletedFromStorage(), mergeDeletedLists(deletedTurmasRef.current||[], cloudDeleted));
                     const mergedRows=mergeRowsByTimestamp(rows,cloudBeforeRows);
-                    const rowsToUpload=mergedRows.map(r=>{
+                    const filteredRows=filterDeletedRows(mergedRows, mergedDeletedRaw);
+                    // Se a turma voltou a existir com timestamp mais novo que a exclusao, o tombstone sai.
+                    const mergedDeleted=mergedDeletedRaw.filter(d=>!filteredRows.some(r=>canonicalClassId(r.id)===canonicalClassId(d.id)));
+                    setDeletedTurmas(mergedDeleted); localStorage.setItem(DELETED_KEY,JSON.stringify(mergedDeleted));
+                    const rowsToUpload=filteredRows.map(r=>{
                         const cloudRow=cloudBefore.get(classCloudId(r));
                         const changed=!cloudRow||comparableRow(cloudRow)!==comparableRow(r);
                         const localNewer=!cloudRow||rowTimestamp(r)>=rowTimestamp(cloudRow);
@@ -677,25 +713,30 @@
                     setData(rowsToUpload.map(r=>({...r,modalidade:getSafeModalidade(r)})));
                     localStorage.setItem(DB_KEY,JSON.stringify(rowsToUpload));
                     const localIds=new Set(rowsToUpload.map(classCloudId)),actions=[];
-                    // Envio conservador: grava/atualiza os registros do merge, mas nunca apaga
-                    // automaticamente registros da nuvem apenas porque um navegador possui menos dados.
+                    // v146: grava/atualiza os registros do merge e APAGA na nuvem somente
+                    // as turmas que estao na lista de excluidas (tombstone).
+                    // Nunca apaga so porque um navegador tem menos dados.
                     rowsToUpload.forEach(r=>actions.push({type:'set',id:classCloudId(r),row:{...r,cloudId:classCloudId(r)}}));
+                    const toDelete=mergedDeleted.filter(d=>cloudBefore.has(classCloudId({id:d.id})));
+                    toDelete.forEach(d=>actions.push({type:'delete',id:classCloudId({id:d.id})}));
                     for(let i=0;i<actions.length;i+=400){
                         setSyncDetail(`Enviando turmas ${Math.min(i+400,actions.length)} de ${actions.length}...`);
                         const batch=writeBatch(window.remoteDB);
-                        actions.slice(i,i+400).forEach(x=>{const ref=doc(window.remoteDB,TURMAS_COLLECTION,x.id);batch.set(ref,x.row,{merge:false});});
+                        actions.slice(i,i+400).forEach(x=>{const ref=doc(window.remoteDB,TURMAS_COLLECTION,x.id);if(x.type==='delete'){batch.delete(ref);}else{batch.set(ref,x.row,{merge:false});}});
                         await withTimeout(batch.commit(),45000,`Lote ${Math.floor(i/400)+1}`);
                     }
                     setSyncDetail('Salvando histórico, substituições e configurações...');
-                    await withTimeout(setDoc(doc(window.remoteDB,'sgt','metadados'),{logs,substitutions,blockedInstructors,extraInstructors,tecnicaWhitelist,lastUpdate:now,updatedBy:safeString(user&&user.email),turmasCount:rowsToUpload.length},{merge:true}),30000,'Metadados');
+                    await withTimeout(setDoc(doc(window.remoteDB,'sgt','metadados'),{logs,substitutions,blockedInstructors,extraInstructors,tecnicaWhitelist,deletedTurmas:mergedDeleted,lastUpdate:now,updatedBy:safeString(user&&user.email),turmasCount:rowsToUpload.length},{merge:true}),30000,'Metadados');
                     setSyncDetail('Verificando a confirmação do servidor...');
                     const verification=await withTimeout(getDocs(collection(window.remoteDB,TURMAS_COLLECTION)),30000,'Verificação final');
                     const verifiedIds=new Set(verification.docs.map(d=>d.id));
                     const missing=rowsToUpload.filter(r=>!verifiedIds.has(classCloudId(r))).map(r=>r.id);
                     if(missing.length)throw new Error(`Verificação falhou: ${missing.length} turma(s) local(is) não foram confirmadas na nuvem: ${missing.slice(0,5).join(', ')}`);
+                    const stillThere=toDelete.filter(d=>verifiedIds.has(classCloudId({id:d.id})));
+                    if(stillThere.length)throw new Error(`Verificação falhou: ${stillThere.length} turma(s) excluída(s) ainda estão na nuvem: ${stillThere.slice(0,5).map(d=>d.id).join(', ')}`);
                     localStorage.setItem(LOCAL_SYNC_KEY,JSON.stringify({lastLocalSave:now,lastCloudSave:now,rows:rowsToUpload.length,pendingCloud:false}));
                     setSyncStatus('saved');setSyncDetail(`Servidor confirmou ${rowsToUpload.length} turma(s) e todos os dados auxiliares.`);setLastSaved(new Date());
-                    showNotify(`Nuvem confirmada: ${rowsToUpload.length} turma(s), histórico, substituições e configurações salvos.`);
+                    showNotify(`Nuvem confirmada: ${rowsToUpload.length} turma(s)${toDelete.length?`, ${toDelete.length} excluída(s) removida(s)`:''}, histórico, substituições e configurações salvos.`);
                     return true;
                 }catch(e){
                     console.error('Falha ao salvar/verificar nuvem:',e);
@@ -852,22 +893,22 @@
 // --- INÍCIO DO PASSO 2: FUNÇÃO PARA EXCLUIR TURMA ---
             const handleDeleteClass = (id) => {
                 if (confirm(`⚠️ ATENÇÃO: Deseja EXCLUIR a turma ${id} permanentemente?`)) {
-                    // 1. Filtra os dados removendo a turma
+                    // v146: a exclusao vira um tombstone e vai para a nuvem no proximo
+                    // "Salvar na nuvem" ou no backup automatico das 08:00, para os
+                    // outros 4 analistas verem a turma sumir tambem, sem ela voltar.
+                    const canonId=canonicalClassId(id);
+                    const entry={id:canonId, deletedAt: new Date().toISOString(), deletedBy: safeString(user&&user.email)};
+                    const newDeleted=mergeDeletedLists(deletedTurmas, [entry]);
                     const newData = data.filter(d => String(d.id) !== String(id));
                     const newSubs = substitutions.filter(sub => String(sub.turmaId) !== String(id));
-                    
-                    // 2. Gera o Log
                     const newLogs = addLog("Exclusão", id, `Turma ${id}`, "Turma removida via lixeira");
-
-                    // 3. Atualiza os estados locais (para sumir da tela na hora)
                     setData(newData);
                     setSubstitutions(newSubs);
                     setLogs(newLogs);
-
-                    // 4. Salva no Firebase/Nuvem
-                    persist(newData, newSubs, newLogs);
-                    
-                    showNotify(`Turma ${id} excluída com sucesso!`, "success");
+                    setDeletedTurmas(newDeleted);
+                    localStorage.setItem(DELETED_KEY, JSON.stringify(newDeleted));
+                    persist(newData, newSubs, newLogs, blockedInstructors, false, newDeleted);
+                    showNotify(`Turma ${id} excluída no computador. Vai para a nuvem no próximo "Salvar na nuvem" ou no backup automático das 08:00.`, "success");
                 }
             };
 const handleClearAllData = () => {
@@ -888,10 +929,14 @@ const handleClearAllData = () => {
                     setSubstitutions(emptySubs);
                     setLogs(finalLogs);
 
-                    // Limpa na nuvem (Firebase)
-                    persist(emptyData, emptySubs, finalLogs);
+                    // v146: zerar tambem precisa virar tombstone, senao a nuvem
+                    // e as outras maquinas trazem as turmas de volta no merge.
+                    const clearDeleted=mergeDeletedLists(deletedTurmas, (Array.isArray(data)?data:[]).map(r=>({id:canonicalClassId(r.id), deletedAt: new Date().toISOString(), deletedBy: safeString(user&&user.email)})));
+                    setDeletedTurmas(clearDeleted);
+                    localStorage.setItem(DELETED_KEY, JSON.stringify(clearDeleted));
+                    persist(emptyData, emptySubs, finalLogs, blockedInstructors, false, clearDeleted);
 
-                    showNotify("O banco de dados foi zerado com sucesso!", "success");
+                    showNotify("O banco de dados foi zerado no computador. As exclusões vão para a nuvem no próximo Salvar na nuvem ou no backup das 08:00.", "success");
                 }
             };
             // --- FIM DO PASSO 2 ---
@@ -4500,7 +4545,7 @@ useEffect(() => {
                             <div className="flex items-center gap-6">
                                 <button onClick={handleFullBackupExport} className="px-3 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 font-bold text-xs flex gap-1 items-center shadow-lg transition border border-indigo-500 animate-pulse hover:animate-none"><Icons.Sync /> Backup</button>
                                 {LOCAL_TEST_MODE && <span className="px-3 py-2 bg-amber-100 text-amber-800 border border-amber-200 rounded-lg font-bold text-xs uppercase tracking-wide">Modo Local</span>}
-                                <div className="flex flex-col items-end">{isSaving ? (<div className="flex items-center gap-2 text-orange-500"><div className="loading-icon"><Icons.Refresh /></div><span className="text-xs font-bold uppercase tracking-wide">Salvando...</span></div>) : (<div className="flex items-center gap-1 text-green-600"><Icons.Check /><span className="text-xs font-bold uppercase tracking-wide">Dados Salvos no PC (v145)</span></div>)}<span className="text-[10px] text-gray-400">{lastSaved ? `Sync: ${lastSaved.toLocaleTimeString()}` : 'Pronto'}</span></div>
+                                <div className="flex flex-col items-end">{isSaving ? (<div className="flex items-center gap-2 text-orange-500"><div className="loading-icon"><Icons.Refresh /></div><span className="text-xs font-bold uppercase tracking-wide">Salvando...</span></div>) : (<div className="flex items-center gap-1 text-green-600"><Icons.Check /><span className="text-xs font-bold uppercase tracking-wide">Dados Salvos no PC (v146)</span></div>)}<span className="text-[10px] text-gray-400">{lastSaved ? `Sync: ${lastSaved.toLocaleTimeString()}` : 'Pronto'}</span></div>
                                 
                                 {/* BOTÕES DE AÇÃO PRINCIPAIS */}
                                 <div className="flex gap-2"> 
